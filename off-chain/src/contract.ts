@@ -1,22 +1,26 @@
 import {
-  applyParamsToScript,
-  builtinByteString,
-  BuiltinByteString,
+  assertLockValue,
+  cancelParts,
+  claimParts,
+  lockParts,
+  requiredRemainder,
+  slotStart,
+  sortVestingBundle,
+  vestedQuantity,
+  vestingScript,
+  vestingScriptAddress,
+  type Credential,
+  type VestedAsset,
+  type VestingDatum,
+} from "@contracts-library/meshjs";
+import {
+  applyCborEncoding,
   BuiltTx,
   deserializeDatum,
-  Integer,
   IFetcher,
   ISubmitter,
-  List,
-  mConStr0,
-  mConStr1,
-  mint,
   NetworkInput,
-  output,
-  outputReference,
   resolveScriptHash,
-  spend,
-  stringToHex,
   TxBuilder,
   TxWallet,
   UTxO,
@@ -24,14 +28,111 @@ import {
 
 import { bundledBlueprint } from "./blueprint.generated.js";
 
-// Core, framework-agnostic bindings for the GiftCard contract. This module has
-// no Node-only dependencies (no `fs`), so it is safe to import in a browser
-// frontend as well as a backend. The on-chain blueprint is bundled in at build
-// time from ../blueprint/plutus.json (see scripts/bundle-blueprint.mjs), so the
-// contract always knows its validators — consumers never supply them.
+/** Structural shape of Mesh's deserialized `Data` (JSON form). */
+type RawData = {
+  constructor?: bigint | number | string;
+  fields?: RawData[];
+  bytes?: string;
+  int?: bigint | number;
+  list?: RawData[];
+};
 
-/** Plutus language version the on-chain validators are compiled to. */
+function asConstr(d: unknown, index: number, what: string): RawData[] {
+  const r = d as RawData | null;
+  if (!r || r.constructor === undefined || Number(r.constructor) !== index || !Array.isArray(r.fields)) {
+    throw new Error(`Invalid vesting datum: expected ${what} (constr ${index})`);
+  }
+  return r.fields;
+}
+
+function asBytes(d: unknown, what: string): string {
+  const r = d as RawData | null;
+  if (!r || typeof r.bytes !== "string") {
+    throw new Error(`Invalid vesting datum: expected ${what} as bytes`);
+  }
+  return r.bytes;
+}
+
+function asInt(d: unknown, what: string): number {
+  const r = d as RawData | null;
+  if (!r || (typeof r.int !== "bigint" && typeof r.int !== "number")) {
+    throw new Error(`Invalid vesting datum: expected ${what} as int`);
+  }
+  return Number(r.int);
+}
+
+function decodeCredential(d: unknown): Credential {
+  const r = d as RawData | null;
+  const index = r?.constructor === undefined ? -1 : Number(r.constructor);
+  if (index === 0) return { kind: "key", hash: asBytes(r?.fields?.[0], "credential hash") };
+  if (index === 1) return { kind: "script", hash: asBytes(r?.fields?.[0], "credential hash") };
+  throw new Error("Invalid vesting datum: unknown credential constructor");
+}
+
+/**
+ * Decode an inline datum CBOR (as carried by a vesting UTxO's `plutusData`)
+ * back into a `VestingDatum`. Inverse of the library's `vestingDatumToData`.
+ * Throws on malformed input — a datum that does not parse is not a vesting
+ * instance.
+ */
+export function decodeVestingDatum(cbor: string): VestingDatum {
+  const fields = asConstr(deserializeDatum(cbor), 0, "VestingDatum");
+  if (fields.length !== 6) {
+    throw new Error(
+      `Invalid vesting datum: expected 6 fields, got ${fields.length}`,
+    );
+  }
+  const vestingRaw = fields[2] as RawData | null;
+  const vesting = (vestingRaw?.list ?? []).map((entry) => {
+    const f = asConstr(entry, 0, "VestedAsset");
+    if (f.length !== 3) {
+      throw new Error(`Invalid vesting datum: VestedAsset needs 3 fields`);
+    }
+    return {
+      policyId: asBytes(f[0], "asset policy"),
+      assetName: asBytes(f[1], "asset name"),
+      total: BigInt(asInt(f[2], "asset total")),
+    };
+  });
+  return {
+    beneficiary: decodeCredential(fields[0]),
+    locker: decodeCredential(fields[1]),
+    vesting,
+    startTime: asInt(fields[3], "startTime"),
+    endTime: asInt(fields[4], "endTime"),
+    recoveryTime: asInt(fields[5], "recoveryTime"),
+  };
+}
+
+// Core, framework-agnostic bindings for the VestLock linear-vesting contract.
+// This module has no Node-only dependencies (no `fs`), so it is safe to import
+// in a browser frontend as well as a backend. The on-chain blueprint is bundled
+// in at build time from ../blueprint/plutus.json (see scripts/bundle-blueprint.mjs),
+// so the contract always knows its validator — consumers never supply it.
+//
+// The off-chain builders come from `@contracts-library/meshjs` (v0.2.0) and
+// target the library's pinned linear-vesting script. The bundled blueprint is
+// verified against that script on construction: this project's on-chain
+// component compiles the same reference validator with the same compiler, so
+// the two must agree — a mismatch fails fast instead of building transactions
+// for the wrong script address.
+
+/** Plutus language version the on-chain validator is compiled to. */
 export const LANGUAGE_VERSION = "V3" as const;
+
+/** The script hash of the linear-vesting validator (Plutus V3). */
+export const VESTING_SCRIPT_HASH =
+  "22de5b9b3db7c2e9f7cef943d5c8a6e667193114328c9676276a8bb1";
+
+/** Re-exported schedule/datum helpers from the ContractsLibrary. */
+export {
+  assertLockValue,
+  requiredRemainder,
+  sortVestingBundle,
+  vestedQuantity,
+  vestingScriptAddress,
+};
+export type { Credential, VestedAsset, VestingDatum };
 
 /**
  * Shape of the CIP-57 blueprint produced by the on-chain `aiken build`. Only
@@ -43,37 +144,10 @@ export type Blueprint = {
   [key: string]: unknown;
 };
 
-/** The two compiled validators the GiftCard flow needs. */
-export type GiftCardValidators = {
-  /** Compiled code of the `gift_card` minting policy. */
-  giftCard: string;
-  /** Compiled code of the `redeem` spending validator. */
-  redeem: string;
-};
-
-/** A reference to the seed UTxO that parameterises a gift card. */
-export type SeedUtxo = {
-  txHash: string;
-  outputIndex: number;
-};
-
-/**
- * The parameterised scripts and derived identifiers for a single gift card.
- * Useful on a frontend to display the policy id / script address without
- * building a transaction.
- */
-export type GiftCardScripts = {
-  giftCardScript: string;
-  policyId: string;
-  redeemScript: string;
-  redeemAddress: string;
-  /** The full asset unit (policy id + hex token name) of the gift-card token. */
-  unit: string;
-};
-
 // Aiken prefixes validator titles with their module name, e.g.
-// "giftcard.gift_card.mint". We match on the "<validator>.<purpose>" suffix so
-// the lookup is independent of the module (file) name.
+// "linear_vesting.linear_vesting.spend". We match on the
+// "<validator>.<purpose>" suffix so the lookup is independent of the module
+// (file) name.
 export function findValidator(blueprint: Blueprint, suffix: string): string {
   const validator = blueprint.validators.find(
     (v) => v.title === suffix || v.title.endsWith(`.${suffix}`),
@@ -87,12 +161,9 @@ export function findValidator(blueprint: Blueprint, suffix: string): string {
   return validator.compiledCode;
 }
 
-/** Pull the gift_card (mint) and redeem (spend) validators out of a blueprint. */
-export function getGiftCardValidators(blueprint: Blueprint): GiftCardValidators {
-  return {
-    giftCard: findValidator(blueprint, "gift_card.mint"),
-    redeem: findValidator(blueprint, "redeem.spend"),
-  };
+/** Pull the `linear_vesting` spend validator out of a blueprint. */
+export function getVestingValidator(blueprint: Blueprint): string {
+  return findValidator(blueprint, "linear_vesting.spend");
 }
 
 /** The blueprint inlined at build time, or null if none was bundled. */
@@ -104,40 +175,61 @@ export function hasBundledBlueprint(): boolean {
 }
 
 /**
- * The GiftCard validators bundled at build time. Throws if none was bundled —
- * build the on-chain component and run the off-chain `just build`, or pass
- * `validators` to the contract explicitly.
+ * The VestLock validator bundled at build time. Throws if none was bundled —
+ * build the on-chain component and run the off-chain `just build`.
  */
-export function getBundledValidators(): GiftCardValidators {
+export function getBundledValidator(): string {
   if (bundledBlueprint === null) {
     throw new Error(
       "No blueprint was bundled into this build. Build the on-chain component " +
         "(its `just build` writes ../blueprint/plutus.json), then run the " +
-        "off-chain `just build`; or pass `validators` to GiftCardContract.",
+        "off-chain `just build`.",
     );
   }
-  return getGiftCardValidators(bundledBlueprint);
+  return getVestingValidator(bundledBlueprint);
+}
+
+/**
+ * Verify the bundled blueprint's validator is the ContractsLibrary
+ * linear-vesting script the off-chain builders target. Compares script hashes
+ * (the blueprint carries single-CBOR code while Mesh hashes the double-CBOR
+ * form, so the bundled code is encoded first — exactly as the library's
+ * `vestingScript()` does). Throws on mismatch — a drifted blueprint must never
+ * silently build transactions for another script address.
+ */
+export function verifyBlueprintMatchesLibrary(blueprint: Blueprint): void {
+  const bundledCode = getVestingValidator(blueprint);
+  const bundledHash = resolveScriptHash(
+    applyCborEncoding(bundledCode),
+    LANGUAGE_VERSION,
+  );
+  const libraryHash = resolveScriptHash(vestingScript().code, LANGUAGE_VERSION);
+  if (bundledHash !== libraryHash) {
+    throw new Error(
+      `Bundled blueprint drifted from the ContractsLibrary vesting script: ` +
+        `blueprint ${bundledHash} != library ${libraryHash}. Rebuild on-chain.`,
+    );
+  }
+  if (bundledHash !== VESTING_SCRIPT_HASH) {
+    throw new Error(
+      `Bundled validator hash ${bundledHash} != expected ${VESTING_SCRIPT_HASH}.`,
+    );
+  }
 }
 
 /**
  * Where the contract reads the chain and sends transactions. Every Mesh
  * provider (BlockfrostProvider, YaciProvider, ...) is both.
  */
-export type GiftCardProvider = IFetcher & ISubmitter;
+export type VestingProvider = IFetcher & ISubmitter;
 
-/**
- * The lovelace and assets to lock in a gift card, by unit (policy id + hex
- * asset name); amounts are bigint, e.g. `{ lovelace: 5_000_000n }`.
- */
-export type GiftValue = { lovelace?: bigint } & Record<string, bigint>;
-
-export type GiftCardContractInput = {
+export type VestingContractInput = {
   /**
    * Reads chain state (UTxOs, protocol parameters, cost models) and submits.
    * Give a MeshWallet the same provider object: its UTxO reads are cached for
    * 10 s, and a submit through this provider clears that cache.
    */
-  provider: GiftCardProvider;
+  provider: VestingProvider;
   /**
    * The network transactions are built for: "preview", "preprod", "mainnet",
    * or a devnet's `customNetwork(...)`. Every address is checked against it.
@@ -150,151 +242,97 @@ export type GiftCardContractInput = {
   wallet: TxWallet;
 };
 
-export class GiftCardContract {
-  private readonly provider: GiftCardProvider;
+export class VestingContract {
+  private readonly provider: VestingProvider;
   private readonly wallet: TxWallet;
   private readonly builder: TxBuilder;
-  private readonly giftCardCompiledCode: string;
-  private readonly redeemCompiledCode: string;
+  private readonly networkId: 0 | 1;
 
-  constructor(input: GiftCardContractInput) {
+  constructor(input: VestingContractInput) {
     this.provider = input.provider;
     this.wallet = input.wallet;
     // One builder builds every transaction. It reads protocol parameters and
     // cost models from the provider, and works out the scripts' execution
     // units with Mesh's local evaluator: no provider evaluation endpoint needed.
     this.builder = new TxBuilder({ network: input.network, provider: input.provider });
-    const validators = getBundledValidators();
-    this.giftCardCompiledCode = validators.giftCard;
-    this.redeemCompiledCode = validators.redeem;
-  }
-
-  /** Apply the (token name, seed UTxO) parameters to the one-shot mint policy. */
-  private giftCardCbor(
-    tokenNameHex: string,
-    utxoTxHash: string,
-    utxoTxId: number,
-  ): string {
-    return applyParamsToScript(
-      this.giftCardCompiledCode,
-      [builtinByteString(tokenNameHex), outputReference(utxoTxHash, utxoTxId)],
-      "JSON",
-    );
-  }
-
-  /** Apply the (token name, policy id) parameters to the redeem spend script. */
-  private redeemCbor(tokenNameHex: string, policyId: string): string {
-    return applyParamsToScript(this.redeemCompiledCode, [tokenNameHex, policyId]);
+    this.networkId = input.network === "mainnet" ? 1 : 0;
+    // Fail fast if the bundled on-chain validator drifted from the script the
+    // ContractsLibrary builders target.
+    if (bundledBlueprint !== null) verifyBlueprintMatchesLibrary(bundledBlueprint);
+    else getBundledValidator(); // throws with guidance when no blueprint exists
   }
 
   /**
-   * Derive the parameterised scripts, policy id, and redeem address for a gift
-   * card seeded by `seedUtxo`. Pure: no wallet or network access, so it is safe
-   * to call from a frontend to preview an address.
+   * The vesting script address for this network. Pure: no wallet or network
+   * access, so it is safe to call from a frontend to preview an address.
    */
-  getScripts(tokenName: string, seedUtxo: SeedUtxo): GiftCardScripts {
-    const tokenNameHex = stringToHex(tokenName);
-    const giftCardScript = this.giftCardCbor(
-      tokenNameHex,
-      seedUtxo.txHash,
-      seedUtxo.outputIndex,
-    );
-    const policyId = resolveScriptHash(giftCardScript, LANGUAGE_VERSION);
-    const redeemScript = this.redeemCbor(tokenNameHex, policyId);
-    return {
-      giftCardScript,
-      policyId,
-      redeemScript,
-      redeemAddress: this.builder.scriptAddress({
-        code: redeemScript,
-        version: LANGUAGE_VERSION,
-      }),
-      unit: policyId + tokenNameHex,
-    };
+  vestingAddress(): string {
+    return vestingScriptAddress(this.networkId);
   }
 
   /**
-   * Build a transaction that mints a unique gift-card token and locks
-   * `giftValue` at the redeem script address. Returns the built, UNSIGNED
-   * transaction: `await built.sign()` then `await built.submit()` (the wallet
-   * signs), or hand `built.tx` to your own signer.
+   * Build a transaction that locks a vesting instance: the bundle described
+   * by `datum` at the vesting script address with an inline datum. The
+   * builder enforces a well-formed schedule (`startTime < endTime <
+   * recoveryTime`), a sorted bundle, full coverage of every `total`, and no
+   * unprotected surplus. Returns the built, UNSIGNED transaction: `await
+   * built.sign()` then `await built.submit()` (the wallet signs), or hand
+   * `built.tx` to your own signer.
    */
-  createGiftCard = async (
-    tokenName: string,
-    giftValue: GiftValue,
+  lockVesting = async (datum: VestingDatum): Promise<BuiltTx> => {
+    return this.builder.build(lockParts({ datum, networkId: this.networkId }), {
+      payer: this.wallet,
+    });
+  };
+
+  /**
+   * Build a transaction that claims the vested portion of `vestingUtxo` for
+   * its beneficiary. Before `endTime` the required remainder stays locked in
+   * a continuing output under the same datum (handled by the builder); at or
+   * after `endTime` the whole bundle is released to the payer's change
+   * address. The wallet must be the beneficiary (or hold its authorizer).
+   * Returns the built, UNSIGNED transaction, as `lockVesting` does.
+   */
+  claimVesting = async (
+    vestingUtxo: UTxO,
+    datum: VestingDatum,
   ): Promise<BuiltTx> => {
-    // The one-shot policy is parameterised by a UTxO the transaction spends,
-    // so the token can never be minted again: take one of the wallet's.
-    const { utxos } = await this.builder.readPayer(this.wallet);
-    const seed = utxos[0];
-    if (seed === undefined) throw new Error("No UTxOs found in wallet");
-    const tokenNameHex = stringToHex(tokenName);
-    const { giftCardScript, redeemAddress, unit } = this.getScripts(tokenName, seed);
-
     return this.builder.build(
-      [
-        spend.pubKey({ utxo: seed, label: "seed" }),
-        mint.plutus({
-          script: { code: giftCardScript, version: LANGUAGE_VERSION },
-          redeemer: { data: mConStr0([]) },
-          assets: { [tokenNameHex]: 1n },
-        }),
-        output({
-          address: redeemAddress,
-          value: { ...giftValue, [unit]: 1n },
-          // The redeem side re-derives the scripts from this datum.
-          datum: {
-            type: "inline",
-            data: [seed.txHash, seed.outputIndex, tokenNameHex],
-          },
-          label: "giftCard",
-        }),
-      ],
+      claimParts({
+        vestingUtxo,
+        datum,
+        validFrom: slotStart(this.builder, Date.now()),
+      }),
       { payer: this.wallet },
     );
   };
 
   /**
-   * Build a transaction that burns a gift-card token and releases the locked
-   * assets to the wallet. `giftCardUtxo` is the UTxO sitting at the redeem
-   * script address (see `getGiftCardUtxo`). Returns the built, UNSIGNED
-   * transaction, as `createGiftCard` does.
+   * Build a transaction that recovers the remainder of `vestingUtxo` for its
+   * locker. Only valid strictly after `datum.recoveryTime` — a transaction
+   * built earlier will fail on-chain (correctly). The wallet must be the
+   * locker (or hold its authorizer). Returns the built, UNSIGNED
+   * transaction, as `lockVesting` does.
    */
-  redeemGiftCard = async (giftCardUtxo: UTxO): Promise<BuiltTx> => {
-    const inlineDatum = deserializeDatum<List>(
-      giftCardUtxo.output.plutusData!,
-    ).list;
-    const paramTxHash = (inlineDatum[0] as BuiltinByteString).bytes;
-    const paramTxId = Number((inlineDatum[1] as Integer).int);
-    const tokenNameHex = (inlineDatum[2] as BuiltinByteString).bytes;
-
-    const giftCardScript = this.giftCardCbor(tokenNameHex, paramTxHash, paramTxId);
-    const policyId = resolveScriptHash(giftCardScript, LANGUAGE_VERSION);
-    const redeemScript = this.redeemCbor(tokenNameHex, policyId);
-
+  cancelVesting = async (
+    vestingUtxo: UTxO,
+    datum: VestingDatum,
+  ): Promise<BuiltTx> => {
     return this.builder.build(
-      [
-        spend.plutus({
-          utxo: giftCardUtxo,
-          script: { code: redeemScript, version: LANGUAGE_VERSION },
-          redeemer: { data: "" },
-          label: "giftCard",
-        }),
-        mint.plutus({
-          script: { code: giftCardScript, version: LANGUAGE_VERSION },
-          redeemer: { data: mConStr1([]) },
-          assets: { [tokenNameHex]: -1n },
-        }),
-      ],
+      cancelParts({
+        vestingUtxo,
+        datum,
+        validFrom: slotStart(this.builder, Date.now()),
+      }),
       { payer: this.wallet },
     );
   };
 
   /**
-   * Find the gift-card UTxO produced by a `createGiftCard` transaction: the
-   * output carrying an inline datum (the one locked at the redeem address).
+   * Find the vesting UTxO produced by a `lockVesting` transaction: the output
+   * carrying an inline datum (the one locked at the vesting script address).
    */
-  getGiftCardUtxo = async (txHash: string): Promise<UTxO | undefined> => {
+  getVestingUtxo = async (txHash: string): Promise<UTxO | undefined> => {
     const utxos = await this.provider.fetchUTxOs(txHash);
     return utxos.find((u) => u.output.plutusData !== undefined);
   };

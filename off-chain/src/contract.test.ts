@@ -1,50 +1,127 @@
 import { describe, expect, it } from "vitest";
+import { serializeData } from "@meshsdk/core";
+import { vestingDatumToData } from "@contracts-library/meshjs";
 
 import {
-  getBundledValidators,
-  GiftCardContract,
+  assertLockValue,
+  decodeVestingDatum,
+  getBundledValidator,
+  getVestingValidator,
   hasBundledBlueprint,
+  requiredRemainder,
+  sortVestingBundle,
+  VestingContract,
+  VESTING_SCRIPT_HASH,
+  vestedQuantity,
+  vestingScriptAddress,
+  verifyBlueprintMatchesLibrary,
+  bundledBlueprint,
+  type VestingDatum,
 } from "./contract.js";
 
 // The blueprint is bundled before tests run (the npm "pretest" hook calls
 // scripts/bundle-blueprint.mjs), so these run only once the on-chain component
-// has been built. They need no wallet or network — script parameterisation and
-// address derivation are pure.
-const bundled = hasBundledBlueprint();
+// has been built. They need no wallet or network — script derivation, hash
+// verification, and schedule math are pure.
 
-// A throwaway seed UTxO — script derivation is pure, so any well-formed
-// reference works for an offline test.
-const SEED_UTXO = {
-  txHash: "0000000000000000000000000000000000000000000000000000000000000000",
-  outputIndex: 0,
+// Single-asset (ada) schedule: 100 lovelace over [1000, 2000], recovery 3000.
+const DATUM: VestingDatum = {
+  beneficiary: { kind: "key", hash: "11".repeat(28) },
+  locker: { kind: "key", hash: "44".repeat(28) },
+  vesting: [{ policyId: "", assetName: "", total: 100n }],
+  startTime: 1000,
+  endTime: 2000,
+  recoveryTime: 3000,
 };
 
-describe("GiftCard off-chain", () => {
-  it.runIf(bundled)("bundles both validators from the blueprint", () => {
-    const { giftCard, redeem } = getBundledValidators();
-    expect(giftCard.length).toBeGreaterThan(0);
-    expect(redeem.length).toBeGreaterThan(0);
+const bundled = hasBundledBlueprint();
+
+describe("VestLock off-chain", () => {
+  it.runIf(bundled)("bundles the linear_vesting spend validator", () => {
+    const code = getBundledValidator();
+    expect(code.length).toBeGreaterThan(0);
+    expect(getVestingValidator(bundledBlueprint!)).toBe(code);
   });
 
   it.runIf(bundled)(
-    "derives a policy id and redeem address from the bundled blueprint",
+    "bundled blueprint matches the ContractsLibrary vesting script",
     () => {
-      // No validators passed — the contract uses the bundled blueprint.
-      const contract = new GiftCardContract({
-        // Pure derivation does not touch these; cast for the offline test.
-        provider: undefined as never,
-        wallet: undefined as never,
-        network: "preview",
-      });
-
-      const scripts = contract.getScripts("hello world", SEED_UTXO);
-
-      // Policy id is a 28-byte blake2b-224 hash → 56 hex chars.
-      expect(scripts.policyId).toMatch(/^[0-9a-f]{56}$/);
-      // Preview/preprod script addresses are bech32 with the `addr_test` HRP.
-      expect(scripts.redeemAddress.startsWith("addr_test")).toBe(true);
-      // The asset unit is policy id + hex token name ("hello world").
-      expect(scripts.unit).toBe(scripts.policyId + "68656c6c6f20776f726c64");
+      expect(() => verifyBlueprintMatchesLibrary(bundledBlueprint!)).not.toThrow();
     },
   );
+
+  it("derives the vesting script address for testnets", () => {
+    // Pure derivation does not touch these; cast for the offline test.
+    const contract = new VestingContract({
+      provider: undefined as never,
+      wallet: undefined as never,
+      network: "preprod",
+    });
+    expect(contract.vestingAddress()).toBe(vestingScriptAddress(0));
+    expect(contract.vestingAddress().startsWith("addr_test")).toBe(true);
+    // The script hash is the pinned ContractsLibrary validator hash.
+    expect(VESTING_SCRIPT_HASH).toBe(
+      "22de5b9b3db7c2e9f7cef943d5c8a6e667193114328c9676276a8bb1",
+    );
+  });
+
+  it("vestedQuantity: 0 at/before start, half at midpoint, full at/after end", () => {
+    expect(vestedQuantity(100n, 1000, 2000, 500)).toBe(0n);
+    expect(vestedQuantity(100n, 1000, 2000, 1000)).toBe(0n);
+    expect(vestedQuantity(100n, 1000, 2000, 1500)).toBe(50n);
+    expect(vestedQuantity(100n, 1000, 2000, 2000)).toBe(100n);
+    expect(vestedQuantity(100n, 1000, 2000, 5000)).toBe(100n);
+  });
+
+  it("requiredRemainder: half must stay locked at the midpoint", () => {
+    expect(requiredRemainder(DATUM, 1500)).toEqual([
+      { policyId: "", assetName: "", total: 50n },
+    ]);
+    expect(requiredRemainder(DATUM, 2000)).toEqual([]);
+    expect(requiredRemainder(DATUM, 1000)).toEqual([
+      { policyId: "", assetName: "", total: 100n },
+    ]);
+  });
+
+  it("sortVestingBundle orders by (policyId, assetName)", () => {
+    const unsorted = [
+      { policyId: "ab".repeat(28), assetName: "TOKEN", total: 10n },
+      { policyId: "", assetName: "", total: 100n },
+    ];
+    expect(sortVestingBundle(unsorted)).toEqual([
+      { policyId: "", assetName: "", total: 100n },
+      { policyId: "ab".repeat(28), assetName: "TOKEN", total: 10n },
+    ]);
+  });
+
+  it("decodeVestingDatum round-trips the library encoder", () => {
+    const multi: VestingDatum = {
+      ...DATUM,
+      vesting: [
+        { policyId: "", assetName: "", total: 100n },
+        { policyId: "ab".repeat(28), assetName: "544f4b454e", total: 10n },
+      ],
+    };
+    const cbor = serializeData(vestingDatumToData(multi));
+    expect(decodeVestingDatum(cbor)).toEqual(multi);
+    expect(() => decodeVestingDatum("00")).toThrow();
+  });
+
+  it("assertLockValue rejects a shortfall and accepts full coverage", () => {
+    // minLovelace 0 keeps this test about bundle coverage only.
+    expect(() =>
+      assertLockValue(
+        DATUM,
+        [{ unit: "lovelace", quantity: "50" }],
+        { minLovelace: 0n },
+      ),
+    ).toThrow();
+    expect(() =>
+      assertLockValue(
+        DATUM,
+        [{ unit: "lovelace", quantity: "100" }],
+        { minLovelace: 0n },
+      ),
+    ).not.toThrow();
+  });
 });
