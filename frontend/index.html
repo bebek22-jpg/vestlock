@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>VestLock — linear vesting on Cardano preprod</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <header>
+      <h1>VestLock</h1>
+      <p class="tagline">
+        Trust-minimized linear vesting on Cardano. Lock ADA for a beneficiary;
+        it releases linearly, and only the unclaimed remainder can ever come
+        back to the locker — after the recovery time.
+      </p>
+      <p class="meta">
+        <span class="badge">preprod</span>
+        <span>Script <code id="script-address">…</code></span>
+        <span>Hash <code id="script-hash">…</code></span>
+        <span>Provider <strong id="provider-status">…</strong></span>
+      </p>
+      <div id="provider-warning" class="notice" hidden>
+        <p>
+          No preprod provider key configured, so chain reads and transaction
+          submission are disabled. Copy <code>frontend/.env.example</code> to
+          <code>frontend/.env.local</code>, set <code>DEMETER_API_KEY</code> or
+          <code>BLOCKFROST_API_KEY</code>, and restart <code>just frontend</code>
+          — or paste a key here for this browser session only:
+        </p>
+        <form id="runtime-key-form">
+          <select id="runtime-key-kind" aria-label="Provider kind">
+            <option value="demeter">Demeter API key</option>
+            <option value="blockfrost">Blockfrost project id</option>
+          </select>
+          <input
+            id="runtime-key"
+            type="password"
+            placeholder="preprod provider key"
+            autocomplete="off"
+          />
+          <button type="submit">Use key</button>
+        </form>
+      </div>
+    </header>
+
+    <main>
+      <section id="wallet-section">
+        <h2>1. Connect wallet</h2>
+        <div id="wallet-list"></div>
+        <p id="wallet-info" class="muted">No wallet connected.</p>
+      </section>
+
+      <section id="lock-section">
+        <h2>2. Lock a vesting instance</h2>
+        <form id="lock-form">
+          <label>
+            Beneficiary (preprod address <code>addr_test1…</code> or 56-hex
+            payment key hash)
+            <input id="lock-beneficiary" required placeholder="addr_test1…" />
+          </label>
+          <div class="row">
+            <label>
+              Amount (ADA)
+              <input id="lock-amount" required inputmode="decimal" value="5" />
+            </label>
+            <label>
+              Vesting duration
+              <span class="inline">
+                <input id="lock-duration" required type="number" min="0" step="any" value="10" />
+                <select id="lock-duration-unit">
+                  <option value="minutes" selected>minutes</option>
+                  <option value="hours">hours</option>
+                  <option value="days">days</option>
+                </select>
+              </span>
+            </label>
+            <label>
+              Recovery delay after end
+              <span class="inline">
+                <input id="lock-recovery" required type="number" min="0" step="any" value="10" />
+                <select id="lock-recovery-unit">
+                  <option value="minutes" selected>minutes</option>
+                  <option value="hours">hours</option>
+                  <option value="days">days</option>
+                </select>
+              </span>
+            </label>
+          </div>
+          <p class="muted">
+            Vesting starts when the lock transaction lands. Short durations
+            (minutes) are handy for a preprod demo; use days for real schedules.
+            The connected wallet is the locker.
+          </p>
+          <button id="lock-submit" type="submit" disabled>Lock</button>
+        </form>
+        <div id="saved-locks"></div>
+      </section>
+
+      <section id="inspect-section">
+        <h2>3. Inspect, claim, or recover</h2>
+        <form id="inspect-form">
+          <label>
+            Lock transaction hash
+            <input id="inspect-tx" required placeholder="64-hex transaction hash" />
+          </label>
+          <button id="inspect-submit" type="submit" disabled>Inspect</button>
+        </form>
+        <div id="inspect-result"></div>
+        <div class="row">
+          <button id="claim-submit" type="button" disabled>
+            Claim vested portion (beneficiary)
+          </button>
+          <button id="cancel-submit" type="button" disabled>
+            Recover remainder (locker, after recovery time)
+          </button>
+        </div>
+        <p class="muted">
+          A partial claim leaves the remainder locked under the same datum in a
+          continuing output — inspect the claim transaction hash to see (and
+          claim from) the updated instance.
+        </p>
+      </section>
+
+      <section>
+        <h2>Status</h2>
+        <div id="status" role="status" aria-live="polite">
+          <p class="muted">Ready.</p>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <p class="muted">
+        Cardano DevX Hackathon · team bebek22 · ContractsLibrary linear-vesting
+        validator (Plutus V3) via MeshJS. Preprod only — no real funds.
+      </p>
+    </footer>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

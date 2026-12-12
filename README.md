@@ -16,6 +16,9 @@ claw back unvested funds; unclaimed funds are never stranded.
   (byte-identical to the library's pinned validator).
 - **Off-chain**: MeshJS builders from `@contracts-library/meshjs` v0.2.0
   (`lockParts` / `claimParts` / `cancelParts`) in `off-chain/src/contract.ts`.
+- **Frontend**: Vite + TypeScript browser UI in `frontend/` — CIP-30 wallet
+  connect, lock / inspect / claim / recover forms wired to the off-chain
+  `VestingContract`, running against preprod.
 - **Spec**: [`spec/vesting.md`](spec/vesting.md) — actors, datum, redeemer,
   transactions, invariants.
 
@@ -30,6 +33,7 @@ vestlock/
 ├── AGENTS.md                   # Guidance for AI coding agents (CLAUDE.md imports it)
 ├── on-chain/                   # Aiken
 ├── off-chain/                  # MeshJS (TypeScript)
+├── frontend/                   # Vite + TypeScript browser UI (preprod)
 ├── devnet/                     # Yaci DevKit (TypeScript)
 ├── blueprint/                  # CIP-57 Plutus blueprint (drop or build plutus.json here)
 ├── spec/                       # Protocol specification (plain Markdown)
@@ -44,7 +48,26 @@ just test     # Build the blueprint, then run every component's tests in order
 just clean    # Remove build artifacts
 ```
 
-## Using VestLock
+## Frontend
+
+Browser UI against **preprod**: connect a CIP-30 wallet (Eternl, Lace,
+Vespr, … switched to preprod), lock ADA for a beneficiary, inspect a vesting
+instance by its lock transaction hash, claim the vested portion, and recover
+the remainder after the recovery time. One command:
+
+```bash
+cp frontend/.env.example frontend/.env.local   # set your preprod provider key
+just frontend                                  # http://localhost:5173
+```
+
+The provider key is supplied by whoever runs it — a
+[Demeter](https://demeter.run) API key for preprod (`DEMETER_API_KEY`) or a
+[Blockfrost](https://blockfrost.io) preprod project id
+(`BLOCKFROST_API_KEY`) in `frontend/.env.local` (gitignored; see
+`frontend/.env.example`). Details and a demo round-trip walkthrough:
+[`frontend/README.md`](frontend/README.md).
+
+## Using VestLock (CLI)
 
 ```bash
 # Lock 100 ADA for a beneficiary (56-hex payment key hash), vesting over
