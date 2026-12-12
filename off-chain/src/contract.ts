@@ -242,6 +242,19 @@ export type VestingContractInput = {
   wallet: TxWallet;
 };
 
+/**
+ * How far in the past claim/cancel validity lower bounds are set.
+ *
+ * The bound is derived from the local wall clock, but the submitting node
+ * judges it against its own slot clock. If the local clock runs ahead of
+ * the node's (observed ~12 s on preprod from the build VM), a bound of
+ * "now" lands in a future slot and the ledger refuses the transaction
+ * (OutsideValidityIntervalUTxO). Backdating the bound is safe: a claim
+ * simply vests as of the bound (the remainder stays locked and claimable
+ * later), and a cancel bound only has to exceed recovery_time.
+ */
+const VALIDITY_SKEW_MS = 90_000;
+
 export class VestingContract {
   private readonly provider: VestingProvider;
   private readonly wallet: TxWallet;
@@ -301,7 +314,10 @@ export class VestingContract {
       claimParts({
         vestingUtxo,
         datum,
-        validFrom: slotStart(this.builder, Date.now()),
+        validFrom: slotStart(
+          this.builder,
+          Math.max(Date.now() - VALIDITY_SKEW_MS, datum.startTime),
+        ),
       }),
       { payer: this.wallet },
     );
@@ -322,7 +338,10 @@ export class VestingContract {
       cancelParts({
         vestingUtxo,
         datum,
-        validFrom: slotStart(this.builder, Date.now()),
+        validFrom: slotStart(
+          this.builder,
+          Math.max(Date.now() - VALIDITY_SKEW_MS, datum.recoveryTime + 1_000),
+        ),
       }),
       { payer: this.wallet },
     );

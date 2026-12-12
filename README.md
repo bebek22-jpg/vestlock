@@ -133,13 +133,28 @@ To target a different network, edit that one line to `preview`, `preprod`, or `m
 
 ## Preprod deployment
 
-Validators are deployed to **preprod** (script addresses + policy IDs below;
-deployment transactions to be recorded here after the Dec 12 deployment run).
+Validators are deployed to **preprod**. The linear-vesting validator is a
+spend validator (no minting policy, so there are no policy IDs); instances
+live as UTxOs with inline datums at the script address.
 
 | Item | Value |
 |------|-------|
 | `linear_vesting` spend validator | script hash `22de5b9b3db7c2e9f7cef943d5c8a6e667193114328c9676276a8bb1` |
 | Vesting script address (preprod, network id 0) | `addr_test1wq3dukum8kmu960hemu584wg5mnxwxf3zsege9nkya4ghvg0mmkaq` |
+
+### End-to-end proof on preprod (2026-12-12)
+
+A full lock → partial claim → cancel round-trip with real preprod
+transactions, run through the off-chain CLI/`VestingContract` above. One
+throwaway wallet played both locker and beneficiary. Schedule: 5 ADA
+vesting linearly over 7.2 minutes
+(2026-12-12T02:20:32Z → 02:27:44Z), recoverable after 02:34:56Z.
+
+| Step | Transaction | Result |
+|------|-------------|--------|
+| Lock 5 ADA | [`5bf3651c…fac74`](https://preprod.cardanoscan.io/transaction/5bf3651c0dbb0be3e453a913bc39604ef695ded4dbf6e8cf5456de576b5fac74) (block 5,518,819) | 5,000,000 lovelace at the script address with the vesting inline datum |
+| Partial claim | [`aaa26922…cb74e`](https://preprod.cardanoscan.io/transaction/aaa269220a35cc323592e905ce1484769fe16638271d90655b08c3777dbcb74e) (block 5,518,834) | 3,500,000 lovelace (70% vested) claimed; 1,500,000 lovelace continuing output under the identical datum |
+| Cancel / recover | [`443dc44e…d455`](https://preprod.cardanoscan.io/transaction/443dc44e1968fbdcad6daf06f40f42aeb3fdcd7eea3048762e92d63a0a73d455) (block 5,518,862) | remaining 1,500,000 lovelace recovered by the locker after recovery_time; no continuing vesting UTxO |
 
 ## Team
 
