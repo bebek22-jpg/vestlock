@@ -156,6 +156,10 @@ vesting linearly over 7.2 minutes
 | Partial claim | [`aaa26922…cb74e`](https://preprod.cardanoscan.io/transaction/aaa269220a35cc323592e905ce1484769fe16638271d90655b08c3777dbcb74e) (block 5,518,834) | 3,500,000 lovelace (70% vested) claimed; 1,500,000 lovelace continuing output under the identical datum |
 | Cancel / recover | [`443dc44e…d455`](https://preprod.cardanoscan.io/transaction/443dc44e1968fbdcad6daf06f40f42aeb3fdcd7eea3048762e92d63a0a73d455) (block 5,518,862) | remaining 1,500,000 lovelace recovered by the locker after recovery_time; no continuing vesting UTxO |
 
+## Pitch
+
+[pitch.pdf](pitch.pdf) — problem, product, preprod proof, security posture, business and roadmap.
+
 ## Team
 
 - **bebek22** — Anang Yufianto (bebek1922kaka@gmail.com)
